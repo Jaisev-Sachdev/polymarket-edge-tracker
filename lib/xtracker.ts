@@ -1,107 +1,114 @@
 // XTracker API — public, no auth needed
+// https://xtracker.polymarket.com
 // Tracks Elon Musk post counts for Polymarket tweet markets
 
 const XTRACKER_BASE = "https://xtracker.polymarket.com/api";
-const ELON_USER_ID = "c4e2a911-36ec-4453-8a39-1edb5e6b2969";
 
 export interface XTrackerTracking {
   id: string;
   title: string;
-  startTime: string;
-  endTime: string;
-  postCount: number;
-  projectedCount?: number;
-  status: "active" | "completed" | "upcoming";
+  startDate: string;
+  endDate: string;
+  isActive: boolean;
 }
 
 export interface XTrackerStats {
+  total: number;       // current cumulative count
+  pace: number;        // projected final count
+  percentComplete: number;
+  daysElapsed: number;
+  daysRemaining: number;
+  daysTotal: number;
+  isComplete: boolean;
+  daily: { date: string; count: number; cumulative: number }[];
+}
+
+export interface TrackingDetail {
   tracking: XTrackerTracking;
-  stats: {
-    postCount: number;
-    hoursElapsed: number;
-    hoursRemaining: number;
-    projectedFinal: number;
-    dailyAverage: number;
-    runRate: number; // posts/hour
-  };
+  stats: XTrackerStats;
+  // Computed
+  runRate: number;  // posts per hour (based on last 24h)
+  projectedCount: number;
+  hoursRemaining: number;
 }
 
 async function fetchJson(url: string) {
   const res = await fetch(url, {
     headers: { "User-Agent": "PolyEdgeTracker/1.0" },
-    next: { revalidate: 30 }, // Cache 30s
+    next: { revalidate: 30 },
   });
   if (!res.ok) throw new Error(`XTracker ${res.status}: ${url}`);
-  return res.json();
+  const body = await res.json();
+  return body?.success ? body.data : body;
 }
 
 export async function getActiveTrackings(): Promise<XTrackerTracking[]> {
   try {
-    const data = await fetchJson(
-      `${XTRACKER_BASE}/users/elonmusk/trackings?activeOnly=true`
-    );
-    return (data?.trackings || data || []).map((t: Record<string, unknown>) => ({
-      id: t.id as string,
-      title: t.title as string,
-      startTime: t.startTime as string,
-      endTime: t.endTime as string,
-      postCount: (t.postCount as number) || 0,
-      status: "active" as const,
-    }));
+    const data = await fetchJson(`${XTRACKER_BASE}/users/elonmusk/trackings?activeOnly=true`);
+    const arr = Array.isArray(data) ? data : [];
+    return arr.filter((t: XTrackerTracking) => t.isActive);
   } catch (e) {
-    console.error("XTracker error:", e);
+    console.error("XTracker trackings error:", e);
     return [];
   }
 }
 
-export async function getTrackingStats(trackingId: string): Promise<XTrackerStats | null> {
+export async function getTrackingDetail(trackingId: string): Promise<TrackingDetail | null> {
   try {
-    const data = await fetchJson(
-      `${XTRACKER_BASE}/trackings/${trackingId}?includeStats=true`
-    );
-    const t = data?.tracking || data;
+    const data = await fetchJson(`${XTRACKER_BASE}/trackings/${trackingId}?includeStats=true`);
+
+    const tracking: XTrackerTracking = {
+      id: data.id,
+      title: data.title,
+      startDate: data.startDate,
+      endDate: data.endDate,
+      isActive: data.isActive,
+    };
+
+    const stats: XTrackerStats = data.stats || {
+      total: 0,
+      pace: 0,
+      percentComplete: 0,
+      daysElapsed: 0,
+      daysRemaining: 0,
+      daysTotal: 0,
+      isComplete: false,
+      daily: [],
+    };
+
+    // Calculate run rate from last 24h of hourly data
+    const daily = stats.daily || [];
+    const last24 = daily.slice(-24);
+    const last24Total = last24.reduce((sum, d) => sum + d.count, 0);
+    const runRate = last24Total / Math.max(1, last24.length);
+
+    // Hours remaining
     const now = new Date();
-    const start = new Date(t.startTime);
-    const end = new Date(t.endTime);
-    const hoursElapsed = Math.max(0, (now.getTime() - start.getTime()) / 3600000);
-    const hoursTotal = (end.getTime() - start.getTime()) / 3600000;
-    const hoursRemaining = Math.max(0, hoursTotal - hoursElapsed);
-    const postCount = t.postCount || data?.stats?.postCount || 0;
-    const runRate = hoursElapsed > 0 ? postCount / hoursElapsed : 0;
-    const projectedFinal = postCount + runRate * hoursRemaining;
+    const end = new Date(tracking.endDate);
+    const hoursRemaining = Math.max(0, (end.getTime() - now.getTime()) / 3600000);
 
     return {
-      tracking: {
-        id: t.id,
-        title: t.title,
-        startTime: t.startTime,
-        endTime: t.endTime,
-        postCount,
-        projectedCount: Math.round(projectedFinal),
-        status: now < end ? "active" : "completed",
-      },
-      stats: {
-        postCount,
-        hoursElapsed: Math.round(hoursElapsed * 10) / 10,
-        hoursRemaining: Math.round(hoursRemaining * 10) / 10,
-        projectedFinal: Math.round(projectedFinal),
-        dailyAverage: runRate * 24,
-        runRate: Math.round(runRate * 10) / 10,
-      },
+      tracking,
+      stats,
+      runRate: Math.round(runRate * 10) / 10,
+      projectedCount: stats.pace || Math.round(stats.total + runRate * hoursRemaining),
+      hoursRemaining: Math.round(hoursRemaining * 10) / 10,
     };
   } catch (e) {
-    console.error("XTracker stats error:", e);
+    console.error("XTracker detail error:", e);
     return null;
   }
 }
 
-export async function getDailyMetrics(startDate: string, endDate: string) {
+export async function getAllActiveDetails(): Promise<TrackingDetail[]> {
   try {
-    const url = `${XTRACKER_BASE}/metrics/${ELON_USER_ID}?startDate=${startDate}&endDate=${endDate}`;
-    const data = await fetchJson(url);
-    return data?.metrics || data || [];
+    const trackings = await getActiveTrackings();
+    const details = await Promise.all(
+      trackings.slice(0, 4).map((t) => getTrackingDetail(t.id).catch(() => null))
+    );
+    return details.filter((d): d is TrackingDetail => d !== null);
   } catch (e) {
-    console.error("XTracker metrics error:", e);
+    console.error("XTracker getAllActive error:", e);
     return [];
   }
 }

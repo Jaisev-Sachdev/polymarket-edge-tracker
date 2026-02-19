@@ -7,23 +7,27 @@ import { useState, useEffect, useCallback } from "react";
 interface TweetTracking {
   id: string;
   title: string;
-  startTime: string;
-  endTime: string;
-  postCount: number;
-  projectedCount?: number;
-  status: "active" | "completed" | "upcoming";
+  startDate: string;
+  endDate: string;
+  isActive: boolean;
 }
 
-interface TrackingStats {
+interface XTrackerStats {
+  total: number;
+  pace: number;
+  percentComplete: number;
+  daysElapsed: number;
+  daysRemaining: number;
+  daysTotal: number;
+  isComplete: boolean;
+}
+
+interface TrackingDetail {
   tracking: TweetTracking;
-  stats: {
-    postCount: number;
-    hoursElapsed: number;
-    hoursRemaining: number;
-    projectedFinal: number;
-    dailyAverage: number;
-    runRate: number;
-  };
+  stats: XTrackerStats;
+  runRate: number;
+  projectedCount: number;
+  hoursRemaining: number;
 }
 
 interface CryptoPrice {
@@ -137,7 +141,7 @@ function SectionHeader({
 function TweetTrackerCard({
   data,
 }: {
-  data: { trackingStats: TrackingStats[]; fetchedAt: string } | null;
+  data: { trackingDetails: TrackingDetail[]; fetchedAt: string } | null;
 }) {
   if (!data) {
     return (
@@ -148,16 +152,14 @@ function TweetTrackerCard({
     );
   }
 
-  const { trackingStats } = data;
+  const { trackingDetails } = data;
 
-  if (trackingStats.length === 0) {
+  if (trackingDetails.length === 0) {
     return (
       <div className="card">
         <SectionHeader icon="🐦" title="Elon Tweet Counter" subtitle="XTracker — real-time" live />
         <p className="text-gray-500 text-sm">No active tracking periods found.</p>
-        <p className="text-gray-600 text-xs mt-1">
-          Updated {timeAgo(data.fetchedAt)}
-        </p>
+        <p className="text-gray-600 text-xs mt-1">Updated {timeAgo(data.fetchedAt)}</p>
       </div>
     );
   }
@@ -167,24 +169,24 @@ function TweetTrackerCard({
       <SectionHeader
         icon="🐦"
         title="Elon Tweet Counter"
-        subtitle="XTracker — real-time post counting"
+        subtitle="XTracker — live post counting"
         live
       />
       <div className="space-y-4">
-        {trackingStats.map(({ tracking, stats }) => {
-          const pct = stats.hoursElapsed / (stats.hoursElapsed + stats.hoursRemaining) || 0;
+        {trackingDetails.map(({ tracking, stats, runRate, projectedCount, hoursRemaining }) => {
+          const pct = stats.percentComplete / 100;
           return (
             <div key={tracking.id} className="border border-gray-800 rounded-lg p-3">
               <div className="flex justify-between items-start mb-2">
-                <div>
-                  <p className="text-white text-sm font-medium">{tracking.title}</p>
-                  <p className="text-gray-500 text-xs">{hoursUntil(tracking.endTime)}</p>
+                <div className="flex-1 mr-3">
+                  <p className="text-white text-sm font-medium leading-tight">{tracking.title}</p>
+                  <p className="text-gray-500 text-xs mt-0.5">
+                    {hoursRemaining.toFixed(1)}h left · {Math.round(pct * 100)}% through period
+                  </p>
                 </div>
-                <div className="text-right">
-                  <span className="text-green-400 text-2xl font-bold">
-                    {stats.postCount}
-                  </span>
-                  <p className="text-gray-500 text-xs">tweets so far</p>
+                <div className="text-right flex-shrink-0">
+                  <span className="text-green-400 text-3xl font-bold">{stats.total}</span>
+                  <p className="text-gray-500 text-xs">tweets</p>
                 </div>
               </div>
 
@@ -199,15 +201,15 @@ function TweetTrackerCard({
               <div className="grid grid-cols-3 gap-2 text-center">
                 <div>
                   <p className="stat-label">Run Rate</p>
-                  <p className="text-yellow-400 font-bold">{stats.runRate}/hr</p>
+                  <p className="text-yellow-400 font-bold">{runRate}/hr</p>
                 </div>
                 <div>
                   <p className="stat-label">Projected</p>
-                  <p className="text-blue-400 font-bold">{tracking.projectedCount ?? "—"}</p>
+                  <p className="text-blue-400 font-bold">{projectedCount}</p>
                 </div>
                 <div>
-                  <p className="stat-label">Daily Avg</p>
-                  <p className="text-purple-400 font-bold">{Math.round(stats.dailyAverage)}</p>
+                  <p className="stat-label">XTracker Pace</p>
+                  <p className="text-purple-400 font-bold">{stats.pace}</p>
                 </div>
               </div>
             </div>
@@ -531,7 +533,7 @@ function EdgePanel({
 
 export default function Dashboard() {
   const [tweetsData, setTweetsData] = useState<{
-    trackingStats: TrackingStats[];
+    trackingDetails: TrackingDetail[];
     fetchedAt: string;
   } | null>(null);
   const [pricesData, setPricesData] = useState<{

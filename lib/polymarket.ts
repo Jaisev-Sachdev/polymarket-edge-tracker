@@ -1,8 +1,7 @@
 // Polymarket Gamma API — public, no auth needed
-// Fetches active markets for Elon tweet counts and crypto price events
+// Fetch active markets relevant to Elon tweet counts and crypto prices
 
 const GAMMA_BASE = "https://gamma-api.polymarket.com";
-const CLOB_BASE = "https://clob.polymarket.com";
 
 export interface PolyMarket {
   id: string;
@@ -11,7 +10,6 @@ export interface PolyMarket {
   category: "elon" | "crypto" | "other";
   endDate: string;
   volume: number;
-  liquidity: number;
   outcomes: Outcome[];
   closed: boolean;
   active: boolean;
@@ -20,142 +18,101 @@ export interface PolyMarket {
 export interface Outcome {
   name: string;
   price: number; // 0-1 probability
-  volume: number;
-}
-
-const ELON_KEYWORDS = [
-  "elon", "tweets", "posts", "x.com", "twitter", "musk",
-];
-const CRYPTO_KEYWORDS = [
-  "bitcoin", "btc", "ethereum", "eth", "solana", "sol",
-  "$100k", "$90k", "$80k", "$70k", "crypto",
-];
-
-function categorize(question: string): "elon" | "crypto" | "other" {
-  const q = question.toLowerCase();
-  if (ELON_KEYWORDS.some((k) => q.includes(k))) return "elon";
-  if (CRYPTO_KEYWORDS.some((k) => q.includes(k))) return "crypto";
-  return "other";
 }
 
 function parseOutcomes(market: Record<string, unknown>): Outcome[] {
   try {
-    const outcomes = market.outcomes as string[];
-    const prices = market.outcomePrices as string;
-
-    if (typeof prices === "string") {
-      const priceArr = JSON.parse(prices) as string[];
-      return outcomes.map((name: string, i: number) => ({
-        name,
-        price: parseFloat(priceArr[i] || "0.5"),
-        volume: 0,
-      }));
-    }
-    // Fallback
-    return [
-      { name: "YES", price: parseFloat(market.bestAsk as string || "0.5"), volume: 0 },
-      { name: "NO", price: 1 - parseFloat(market.bestAsk as string || "0.5"), volume: 0 },
-    ];
+    const names: string[] = JSON.parse(market.outcomes as string || '["Yes","No"]');
+    const prices: string[] = JSON.parse(market.outcomePrices as string || '[0.5,0.5]');
+    return names.map((name, i) => ({
+      name,
+      price: parseFloat(prices[i] || "0.5"),
+    }));
   } catch {
     return [
-      { name: "YES", price: 0.5, volume: 0 },
-      { name: "NO", price: 0.5, volume: 0 },
+      { name: "Yes", price: 0.5 },
+      { name: "No", price: 0.5 },
     ];
   }
 }
 
-export async function searchMarkets(query: string, limit = 10): Promise<PolyMarket[]> {
-  try {
-    const encoded = encodeURIComponent(query);
-    const url = `${GAMMA_BASE}/markets?closed=false&active=true&limit=${limit}&title=${encoded}`;
-    const res = await fetch(url, {
-      headers: { "User-Agent": "PolyEdgeTracker/1.0" },
-      next: { revalidate: 60 },
-    });
-    if (!res.ok) throw new Error(`Gamma API ${res.status}`);
-    const data = await res.json();
-    return (data || []).map((m: Record<string, unknown>) => ({
-      id: m.id as string,
-      slug: m.slug as string,
-      question: (m.question || m.title) as string,
-      category: categorize((m.question || m.title) as string),
-      endDate: m.endDate as string,
-      volume: parseFloat(m.volume as string || "0"),
-      liquidity: parseFloat(m.liquidity as string || "0"),
-      outcomes: parseOutcomes(m),
-      closed: m.closed as boolean || false,
-      active: m.active as boolean || true,
-    }));
-  } catch (e) {
-    console.error("Gamma search error:", e);
-    return [];
-  }
+const ELON_PATTERNS = [
+  /elon musk.*(post|tweet)/i,
+  /(post|tweet).*elon musk/i,
+];
+
+const CRYPTO_PATTERNS = [
+  /price of (bitcoin|solana|ethereum)/i,
+  /(bitcoin|btc|solana|sol|ethereum|eth).*(above|below|reach|price|between)/i,
+  /(above|below|reach).*(bitcoin|btc|solana|sol|ethereum|eth)/i,
+];
+
+function categorize(question: string): "elon" | "crypto" | "other" {
+  if (ELON_PATTERNS.some((re) => re.test(question))) return "elon";
+  if (CRYPTO_PATTERNS.some((re) => re.test(question))) return "crypto";
+  return "other";
 }
 
-export async function getMarketBySlug(slug: string): Promise<PolyMarket | null> {
-  try {
-    const url = `${GAMMA_BASE}/markets?slug=${encodeURIComponent(slug)}`;
-    const res = await fetch(url, {
-      headers: { "User-Agent": "PolyEdgeTracker/1.0" },
-      next: { revalidate: 30 },
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    const m = Array.isArray(data) ? data[0] : data;
-    if (!m) return null;
-    return {
-      id: m.id,
-      slug: m.slug,
-      question: m.question || m.title,
-      category: categorize(m.question || m.title),
-      endDate: m.endDate,
-      volume: parseFloat(m.volume || "0"),
-      liquidity: parseFloat(m.liquidity || "0"),
-      outcomes: parseOutcomes(m),
-      closed: m.closed || false,
-      active: m.active || true,
-    };
-  } catch (e) {
-    console.error("Gamma slug error:", e);
-    return null;
-  }
+// Fetch top markets by volume (the Gamma API title search param doesn't work for filtering)
+async function fetchTopMarkets(limit = 300): Promise<PolyMarket[]> {
+  const url = `${GAMMA_BASE}/markets?limit=${limit}&closed=false&active=true&order=volume&ascending=false`;
+  const res = await fetch(url, {
+    headers: { "User-Agent": "PolyEdgeTracker/1.0" },
+    next: { revalidate: 60 },
+  });
+  if (!res.ok) throw new Error(`Gamma API ${res.status}`);
+  const data: Record<string, unknown>[] = await res.json();
+
+  return data.map((m) => ({
+    id: m.id as string,
+    slug: m.slug as string,
+    question: (m.question || m.title) as string,
+    category: categorize((m.question || m.title) as string),
+    endDate: m.endDate as string,
+    volume: parseFloat(m.volume as string || "0"),
+    outcomes: parseOutcomes(m),
+    closed: (m.closed as boolean) || false,
+    active: (m.active as boolean) !== false,
+  }));
+}
+
+// Cache markets for the session
+let _cachedMarkets: PolyMarket[] | null = null;
+let _cacheTime = 0;
+
+async function getMarkets(): Promise<PolyMarket[]> {
+  const now = Date.now();
+  if (_cachedMarkets && now - _cacheTime < 90000) return _cachedMarkets;
+  _cachedMarkets = await fetchTopMarkets(300);
+  _cacheTime = now;
+  return _cachedMarkets;
 }
 
 export async function getElonMarkets(): Promise<PolyMarket[]> {
-  const [elonTweets, elonPosts] = await Promise.all([
-    searchMarkets("elon musk tweets", 8),
-    searchMarkets("elon musk posts", 8),
-  ]);
-  // Deduplicate by id
-  const seen = new Set<string>();
-  return [...elonTweets, ...elonPosts]
-    .filter((m) => {
-      if (seen.has(m.id)) return false;
-      seen.add(m.id);
-      return m.category === "elon";
-    })
+  const all = await getMarkets();
+  const now = new Date();
+  return all
+    .filter((m) => m.category === "elon" && new Date(m.endDate) > now)
     .sort((a, b) => b.volume - a.volume);
 }
 
 export async function getCryptoMarkets(): Promise<PolyMarket[]> {
-  const [btc, sol, eth] = await Promise.all([
-    searchMarkets("bitcoin price", 5),
-    searchMarkets("solana price", 5),
-    searchMarkets("ethereum price", 5),
-  ]);
-  return [...btc, ...sol, ...eth]
-    .filter((m) => m.category === "crypto")
+  const all = await getMarkets();
+  const now = new Date();
+  return all
+    .filter((m) => m.category === "crypto" && new Date(m.endDate) > now)
     .sort((a, b) => b.volume - a.volume)
-    .slice(0, 10);
+    .slice(0, 15);
 }
 
-// Calculate implied probability from price level and market odds
+// ── Edge Calculation ──────────────────────────────────────────────────────────
+
 export interface EdgeSignal {
   market: PolyMarket;
   outcome: string;
   marketOdds: number;
   impliedOdds: number;
-  edge: number; // marketOdds - impliedOdds (positive = market underpricing)
+  edge: number; // positive = market underpricing YES, buy opportunity
   confidence: "high" | "medium" | "low";
   signal: "buy" | "sell" | "hold";
   reason: string;
@@ -164,26 +121,29 @@ export interface EdgeSignal {
 export function calculateEdge(
   market: PolyMarket,
   impliedProbability: number,
-  outcomeName = "YES"
+  outcomeName = "Yes"
 ): EdgeSignal | null {
-  const outcome = market.outcomes.find((o) => o.name === outcomeName);
+  const outcome = market.outcomes.find(
+    (o) => o.name.toLowerCase() === outcomeName.toLowerCase()
+  ) || market.outcomes[0];
+
   if (!outcome) return null;
 
   const edge = impliedProbability - outcome.price;
   const absEdge = Math.abs(edge);
-  const confidence =
-    absEdge > 0.15 ? "high" : absEdge > 0.08 ? "medium" : "low";
-  const signal =
+  const confidence: "high" | "medium" | "low" =
+    absEdge > 0.15 ? "high" : absEdge > 0.07 ? "medium" : "low";
+  const signal: "buy" | "sell" | "hold" =
     edge > 0.05 ? "buy" : edge < -0.05 ? "sell" : "hold";
 
   return {
     market,
-    outcome: outcomeName,
+    outcome: outcome.name,
     marketOdds: outcome.price,
     impliedOdds: impliedProbability,
     edge,
     confidence,
     signal,
-    reason: `Market prices ${outcomeName} at ${(outcome.price * 100).toFixed(1)}%, data implies ${(impliedProbability * 100).toFixed(1)}%`,
+    reason: `Market prices ${outcome.name} at ${(outcome.price * 100).toFixed(1)}%, data implies ${(impliedProbability * 100).toFixed(1)}%`,
   };
 }

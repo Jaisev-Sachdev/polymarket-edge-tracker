@@ -1,77 +1,57 @@
 import { NextResponse } from "next/server";
-import { getActiveTrackings, getTrackingStats } from "@/lib/xtracker";
+import { getAllActiveDetails } from "@/lib/xtracker";
 import { getCryptoPrices } from "@/lib/coingecko";
 import { getElonMarkets, getCryptoMarkets, calculateEdge, EdgeSignal } from "@/lib/polymarket";
 
 export const runtime = "edge";
 export const revalidate = 60;
 
-// Parse bracket from market title like "40-64 tweets" → [40, 64]
+// Parse bucket boundaries from market question
 function parseBracket(question: string): [number, number] | null {
-  const match = question.match(/(\d+)[–\-–](\d+)\s*(tweets?|posts?)/i);
-  if (match) return [parseInt(match[1]), parseInt(match[2])];
-  const ltMatch = question.match(/(?:less than|under|below)\s*(\d+)/i);
-  if (ltMatch) return [0, parseInt(ltMatch[1])];
+  const rangeMatch = question.match(/(\d+)[–\-–](\d+)\s*(tweets?|posts?)/i);
+  if (rangeMatch) return [parseInt(rangeMatch[1]), parseInt(rangeMatch[2])];
+  const ltMatch = question.match(/(?:less than|fewer than|under|below)\s*(\d+)/i);
+  if (ltMatch) return [0, parseInt(ltMatch[1]) - 1];
   const gtMatch = question.match(/(?:more than|over|above|at least)\s*(\d+)/i);
-  if (gtMatch) return [parseInt(gtMatch[1]), 999];
+  if (gtMatch) return [parseInt(gtMatch[1]), 9999];
+  const exactMatch = question.match(/exactly\s*(\d+)/i);
+  if (exactMatch) return [parseInt(exactMatch[1]), parseInt(exactMatch[1])];
   return null;
 }
 
-// Given projected tweet count, calculate probability for each bracket
-function tweetCountProbability(
-  projectedCount: number,
-  bracket: [number, number],
-  uncertainty: number = 20 // stddev in tweet counts
-): number {
-  const [low, high] = bracket;
-  // Simple normal distribution approximation
-  const z_low = (low - projectedCount) / uncertainty;
-  const z_high = (high + 1 - projectedCount) / uncertainty;
-
-  // Approximation of normal CDF
-  function phi(z: number): number {
-    const a = 0.3480242;
-    const b = -0.0958798;
-    const c = 0.7478556;
-    const p = 0.47047;
-    const t = 1 / (1 + p * Math.abs(z));
-    const poly = (a + (b + c * t) * t) * t;
-    const result = 1 - poly * Math.exp(-z * z / 2) / Math.sqrt(2 * Math.PI);
-    return z >= 0 ? result : 1 - result;
-  }
-
-  return Math.max(0, Math.min(1, phi(z_high) - phi(z_low)));
+// Normal CDF approximation
+function normCDF(z: number): number {
+  const t = 1 / (1 + 0.2316419 * Math.abs(z));
+  const d = 0.3989423 * Math.exp((-z * z) / 2);
+  const poly = t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
+  const result = 1 - d * poly;
+  return z >= 0 ? result : 1 - result;
 }
 
-// Price level to probability for crypto markets
-function priceProximityProbability(
+// P(low <= X <= high) where X ~ Normal(mean, stddev)
+function normalProbRange(mean: number, stddev: number, low: number, high: number): number {
+  if (stddev <= 0) return mean >= low && mean <= high ? 1 : 0;
+  return Math.max(0, Math.min(1, normCDF((high + 0.5 - mean) / stddev) - normCDF((low - 0.5 - mean) / stddev)));
+}
+
+// P(price reaches target in timeframe) using log-normal model
+function logNormalProb(
   currentPrice: number,
   targetPrice: number,
   direction: "above" | "below",
-  timeHoursLeft: number
+  hoursLeft: number
 ): number {
-  // Rough volatility-based estimate (BTC ~3% daily vol)
-  const dailyVol = 0.035;
-  const periodVol = dailyVol * Math.sqrt(timeHoursLeft / 24);
+  const dailyVol = 0.035; // 3.5% daily vol (BTC/ETH/SOL average)
+  const periodVol = dailyVol * Math.sqrt(hoursLeft / 24);
   const logReturn = Math.log(targetPrice / currentPrice);
   const z = logReturn / periodVol;
-
-  function phi(z: number): number {
-    const t = 1 / (1 + 0.2316419 * Math.abs(z));
-    const d = 0.3989423 * Math.exp((-z * z) / 2);
-    const poly =
-      t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
-    const result = 1 - d * poly;
-    return z >= 0 ? result : 1 - result;
-  }
-
-  return direction === "above" ? 1 - phi(z) : phi(z);
+  return direction === "above" ? 1 - normCDF(z) : normCDF(z);
 }
 
 export async function GET() {
   try {
-    const [trackings, prices, elonMarkets, cryptoMarkets] = await Promise.all([
-      getActiveTrackings(),
+    const [tweetDetails, prices, elonMarkets, cryptoMarkets] = await Promise.all([
+      getAllActiveDetails(),
       getCryptoPrices(),
       getElonMarkets(),
       getCryptoMarkets(),
@@ -80,92 +60,102 @@ export async function GET() {
     const signals: EdgeSignal[] = [];
 
     // === ELON TWEET EDGES ===
-    if (trackings.length > 0) {
-      const statsPromises = trackings.slice(0, 3).map((t) =>
-        getTrackingStats(t.id).catch(() => null)
-      );
-      const statsResults = await Promise.all(statsPromises);
+    for (const detail of tweetDetails) {
+      const { stats, projectedCount, hoursRemaining } = detail;
 
-      for (const statsResult of statsResults) {
-        if (!statsResult) continue;
-        const { tracking, stats } = statsResult;
-        if (!tracking.projectedCount) continue;
+      // Skip tracking periods that haven't started yet (no data)
+      if (stats.total === 0 && stats.daysElapsed === 0) continue;
 
-        // Find matching Polymarket markets
-        const periodLabel = tracking.title?.split(" ").slice(-2).join(" "); // e.g. "Feb 19"
-        const matchingMarkets = elonMarkets.filter((m) => {
-          const title = m.question.toLowerCase();
-          return title.includes("elon") || title.includes("tweet") || title.includes("post");
-        });
+      // Uncertainty: higher when fewer hours elapsed, caps at ~30 tweets
+      const daysElapsed = stats.daysElapsed || 1;
+      const uncertainty = Math.max(15, 40 / Math.sqrt(daysElapsed));
 
-        for (const market of matchingMarkets.slice(0, 4)) {
-          const bracket = parseBracket(market.question);
-          if (!bracket) continue;
+      for (const market of elonMarkets.slice(0, 6)) {
+        const bracket = parseBracket(market.question);
+        if (!bracket) continue;
 
-          const prob = tweetCountProbability(
-            tracking.projectedCount,
-            bracket,
-            Math.max(10, stats.hoursRemaining * stats.runRate * 0.1 + 15)
-          );
+        const impliedProb = normalProbRange(projectedCount, uncertainty, bracket[0], bracket[1]);
+        const signal = calculateEdge(market, impliedProb, "Yes");
 
-          const signal = calculateEdge(market, prob, "YES");
-          if (signal && signal.confidence !== "low") {
-            signals.push({
-              ...signal,
-              reason: `XTracker projects ${tracking.projectedCount} tweets. ${signal.reason}. Run rate: ${stats.runRate}/hr, ${stats.hoursRemaining}h left.`,
-            });
-          }
-        }
-      }
-    }
-
-    // === CRYPTO PRICE EDGES ===
-    for (const price of prices) {
-      const now = new Date();
-      
-      for (const market of cryptoMarkets) {
-        const q = market.question.toLowerCase();
-        const coinId = price.id;
-        
-        if (!q.includes(coinId) && !q.includes(price.symbol.toLowerCase())) continue;
-
-        // Parse target price from question
-        const priceMatch = market.question.match(/\$(\d+(?:,\d+)?(?:\.\d+)?)[kK]?/);
-        if (!priceMatch) continue;
-
-        let targetPrice = parseFloat(priceMatch[1].replace(",", ""));
-        if (market.question.includes("k") || market.question.includes("K")) {
-          targetPrice *= 1000;
-        }
-
-        const endDate = new Date(market.endDate);
-        const hoursLeft = Math.max(1, (endDate.getTime() - now.getTime()) / 3600000);
-        const direction = q.includes("reach") || q.includes("above") || q.includes("over") || q.includes("exceed") ? "above" : "below";
-
-        const impliedProb = priceProximityProbability(
-          price.current_price,
-          targetPrice,
-          direction,
-          hoursLeft
-        );
-
-        const signal = calculateEdge(market, impliedProb, "YES");
-        if (signal && Math.abs(signal.edge) > 0.06) {
+        if (signal && Math.abs(signal.edge) > 0.05) {
+          const bracketStr = bracket[1] >= 9999 ? `${bracket[0]}+` : `${bracket[0]}-${bracket[1]}`;
           signals.push({
             ...signal,
-            reason: `${price.symbol} at $${price.current_price.toLocaleString()}, target $${targetPrice.toLocaleString()} ${direction} in ${Math.round(hoursLeft)}h. ${signal.reason}`,
+            reason: `XTracker: ${stats.total} tweets so far, projected ${projectedCount} total. ${hoursRemaining}h left. Bracket [${bracketStr}] implied at ${(impliedProb * 100).toFixed(1)}%, market prices at ${(signal.marketOdds * 100).toFixed(1)}%.`,
           });
         }
       }
     }
 
-    // Sort by edge magnitude
+    // === CRYPTO PRICE EDGES ===
+    const now = new Date();
+    for (const price of prices) {
+      for (const market of cryptoMarkets) {
+        const q = market.question.toLowerCase();
+
+        // Match coin
+        const isBTC = (q.includes("bitcoin") || q.includes("btc")) && price.id === "bitcoin";
+        const isETH = (q.includes("ethereum") || q.includes("eth")) && price.id === "ethereum";
+        const isSOL = (q.includes("solana") || q.includes("sol")) && price.id === "solana";
+        if (!isBTC && !isETH && !isSOL) continue;
+
+        const endDate = new Date(market.endDate);
+        const hoursLeft = Math.max(1, (endDate.getTime() - now.getTime()) / 3600000);
+
+        // Parse price range (between $X and $Y)
+        const betweenMatch = market.question.match(/between\s*\$\s*([\d,]+)\s*and\s*\$\s*([\d,]+)/i);
+        if (betweenMatch) {
+          const lo = parseFloat(betweenMatch[1].replace(/,/g, ""));
+          const hi = parseFloat(betweenMatch[2].replace(/,/g, ""));
+          // P(lo <= price <= hi) = P(price >= lo) - P(price >= hi)
+          const probAboveLo = logNormalProb(price.current_price, lo, "above", hoursLeft);
+          const probAboveHi = logNormalProb(price.current_price, hi, "above", hoursLeft);
+          const impliedProb = Math.max(0, probAboveLo - probAboveHi);
+          const signal = calculateEdge(market, impliedProb, "Yes");
+          if (signal && Math.abs(signal.edge) > 0.06) {
+            signals.push({
+              ...signal,
+              reason: `${price.symbol} at $${price.current_price.toLocaleString("en-US", { maximumFractionDigits: 0 })}. P(between $${lo.toLocaleString()}-$${hi.toLocaleString()}) ≈ ${(impliedProb * 100).toFixed(1)}%, market: ${(signal.marketOdds * 100).toFixed(1)}%. ${Math.round(hoursLeft)}h left.`,
+            });
+          }
+          continue;
+        }
+
+        // Parse single price target (above/below)
+        const priceMatch = market.question.match(/\$\s*([\d,]+(?:\.\d+)?)/);
+        if (!priceMatch) continue;
+        const targetPrice = parseFloat(priceMatch[1].replace(/,/g, ""));
+
+        const direction =
+          q.includes("above") || q.includes("over") || q.includes("exceed") ||
+          q.includes("reach") || q.includes("break") || q.includes("greater than") ||
+          q.includes("higher than") || q.includes("more than")
+            ? "above"
+            : "below";
+
+        const impliedProb = logNormalProb(price.current_price, targetPrice, direction, hoursLeft);
+        const signal = calculateEdge(market, impliedProb, "Yes");
+
+        if (signal && Math.abs(signal.edge) > 0.06 && signal.confidence !== "low") {
+          signals.push({
+            ...signal,
+            reason: `${price.symbol} at $${price.current_price.toLocaleString("en-US", { maximumFractionDigits: 0 })}, needs to go ${direction} $${targetPrice.toLocaleString()}. Implied: ${(impliedProb * 100).toFixed(1)}%, market: ${(signal.marketOdds * 100).toFixed(1)}%. ${Math.round(hoursLeft)}h left.`,
+          });
+        }
+      }
+    }
+
+    // Sort by edge magnitude (highest first)
     signals.sort((a, b) => Math.abs(b.edge) - Math.abs(a.edge));
 
     return NextResponse.json({
       signals: signals.slice(0, 10),
-      tweetsData: { activeTrackings: trackings.length },
-      pricesData: { coins: prices.length },
+      meta: {
+        tweetTrackings: tweetDetails.length,
+        coinCount: prices.length,
+        elonMarkets: elonMarkets.length,
+        cryptoMarkets: cryptoMarkets.length,
+      },
       fetchedAt: new Date().toISOString(),
     });
   } catch (error) {
