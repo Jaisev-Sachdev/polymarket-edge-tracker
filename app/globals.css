@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+@reference "tailwindcss";
+
+:root {
+  --background: #0a0a0f;
+  --foreground: #e2e8f0;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: 'Geist Mono', 'JetBrains Mono', 'Fira Code', monospace;
+}
+
+@layer components {
+  .card {
+    @apply bg-gray-900 border border-gray-800 rounded-xl p-4;
+  }
+
+  .badge-buy {
+    @apply bg-green-900/50 text-green-400 border border-green-800 text-xs px-2 py-0.5 rounded-full font-bold;
+  }
+
+  .badge-sell {
+    @apply bg-red-900/50 text-red-400 border border-red-800 text-xs px-2 py-0.5 rounded-full font-bold;
+  }
+
+  .badge-hold {
+    @apply bg-gray-800 text-gray-400 border border-gray-700 text-xs px-2 py-0.5 rounded-full;
+  }
+
+  .stat-label {
+    @apply text-gray-500 text-xs uppercase tracking-wider;
+  }
+
+  .stat-value {
+    @apply text-white font-bold text-lg;
+  }
+
+  .positive {
+    @apply text-green-400;
+  }
+
+  .negative {
+    @apply text-red-400;
+  }
+
+  .neutral {
+    @apply text-gray-400;
+  }
+}
